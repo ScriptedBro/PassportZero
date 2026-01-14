@@ -5,11 +5,13 @@ import {Test} from "forge-std/Test.sol";
 import {PoLIdentity} from "../src/PoLIdentity.sol";
 import {MockProofVerifier} from "../src/MockProofVerifier.sol";
 import {ISoulbound} from "../src/ISoulbound.sol";
+import {IssuerRegistry} from "../src/IssuerRegistry.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 
 contract PoLIdentityTest is Test {
     PoLIdentity public polIdentity;
     MockProofVerifier public mockVerifier;
+    IssuerRegistry public issuerRegistry;
     
     address public owner = address(0x1);
     address public user1 = address(0x2);
@@ -23,7 +25,8 @@ contract PoLIdentityTest is Test {
     function setUp() public {
         vm.startPrank(owner);
         mockVerifier = new MockProofVerifier();
-        polIdentity = new PoLIdentity(address(mockVerifier), owner);
+        issuerRegistry = new IssuerRegistry(owner);
+        polIdentity = new PoLIdentity(address(mockVerifier), owner, address(issuerRegistry));
         mockVerifier.allowProof(validProofHash);
         vm.stopPrank();
     }

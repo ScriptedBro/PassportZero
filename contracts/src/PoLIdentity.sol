@@ -4,8 +4,11 @@ pragma solidity ^0.8.20;
 import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IProofVerifier} from "./IProofVerifier.sol";
 import {ISoulbound} from "./ISoulbound.sol";
+import {IssuerRegistry} from "./IssuerRegistry.sol";
 
 /**
  * @title Proof-of-Life (PoL) Identity Contract
@@ -31,7 +34,7 @@ import {ISoulbound} from "./ISoulbound.sol";
  * - User can mint again after revocation (governance-controlled)
  */
 
-contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
+contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound, EIP712 {
     error AlreadyHasPoL(address owner);
     error InvalidProof();
     error NotTokenOwner();
@@ -43,6 +46,12 @@ contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
     error TokenAlreadyRevoked(uint256 tokenId);
     error InvalidVerifier(address verifier);
     error VerifierUpdateTimelockNotExpired();
+    error InvalidIssuerRegistry(address registry);
+    error IssuerNotTrusted(address issuer);
+    error AttestationExpired(uint256 expiresAt);
+    error AttestationNonceUsed(bytes32 nonce);
+    error InvalidAttestationSignature();
+    error InvalidAttestationSubject(address expected, address actual);
 
     enum Tier {
         None,
@@ -60,7 +69,23 @@ contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
         // Total: 32 bytes (1 slot)
     }
 
+    struct Attestation {
+        address issuer;
+        address subject;
+        uint8 tier;
+        uint32 activePeriods;
+        uint32 totalPeriods;
+        uint256 issuedAt;
+        uint256 expiresAt;
+        bytes32 nonce;
+    }
+
+    bytes32 public constant ATTESTATION_TYPEHASH = keccak256(
+        "Attestation(address issuer,address subject,uint8 tier,uint32 activePeriods,uint32 totalPeriods,uint256 issuedAt,uint256 expiresAt,bytes32 nonce)"
+    );
+
     IProofVerifier public proofVerifier;
+    IssuerRegistry public issuerRegistry;
     uint256 public nextTokenId;
     
     address public pendingVerifier;
@@ -70,6 +95,7 @@ contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
 
     mapping(uint256 => PoLData) private polData;
     mapping(address => uint256) private ownerToTokenId;
+    mapping(bytes32 => bool) private usedAttestationNonces;
 
     event PoLMinted(
         address indexed owner,
@@ -104,12 +130,15 @@ contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
         uint256 timestamp
     );
 
-    constructor(address _proofVerifier, address _owner) 
-        ERC721("Proof-of-Life", "PoL") 
+    constructor(address _proofVerifier, address _owner, address _issuerRegistry) 
+        ERC721("Proof-of-Life", "PoL")
+        EIP712("PoLIdentity", "1")
         Ownable(_owner)
     {
         if (_proofVerifier == address(0)) revert InvalidVerifier(_proofVerifier);
+        if (_issuerRegistry == address(0)) revert InvalidIssuerRegistry(_issuerRegistry);
         proofVerifier = IProofVerifier(_proofVerifier);
+        issuerRegistry = IssuerRegistry(_issuerRegistry);
         verifierUpdateTimelock = DEFAULT_TIMELOCK;
     }
 
@@ -147,6 +176,36 @@ contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
     }
 
     /**
+     * @dev Mints a new PoL token with an issuer-signed attestation
+     * @param att Attestation data signed by a trusted issuer
+     * @param signature EIP-712 signature from the issuer
+     */
+    function mintPoLWithAttestation(
+        Attestation calldata att,
+        bytes calldata signature
+    ) external nonReentrant {
+        if (ownerToTokenId[msg.sender] != 0) revert AlreadyHasPoL(msg.sender);
+        if (att.tier == uint8(Tier.None)) revert InvalidTier();
+
+        _validateAttestation(att, signature);
+        usedAttestationNonces[att.nonce] = true;
+
+        uint256 tokenId = ++nextTokenId;
+
+        ownerToTokenId[msg.sender] = tokenId;
+        polData[tokenId] = PoLData({
+            tier: att.tier,
+            revoked: false,
+            mintedAt: uint128(block.timestamp),
+            lastUpgradedAt: uint128(block.timestamp)
+        });
+
+        _safeMint(msg.sender, tokenId);
+
+        emit PoLMinted(msg.sender, tokenId, Tier(att.tier), block.timestamp);
+    }
+
+    /**
      * @dev Upgrades the tier of an existing PoL token with proof verification
      * @param proof Zero-knowledge proof data for tier upgrade
      * @param publicInputs Public inputs for the proof
@@ -174,6 +233,33 @@ contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
         data.lastUpgradedAt = uint128(block.timestamp);
 
         emit TierUpgraded(msg.sender, tokenId, oldTier, newTier, block.timestamp);
+    }
+
+    /**
+     * @dev Upgrades the tier of an existing PoL token with an issuer-signed attestation
+     * @param att Attestation data signed by a trusted issuer
+     * @param signature EIP-712 signature from the issuer
+     */
+    function upgradeTierWithAttestation(
+        Attestation calldata att,
+        bytes calldata signature
+    ) external nonReentrant {
+        uint256 tokenId = ownerToTokenId[msg.sender];
+        if (tokenId == 0) revert NotTokenOwner();
+        if (att.tier == uint8(Tier.None)) revert InvalidTier();
+
+        PoLData storage data = polData[tokenId];
+        if (data.revoked) revert TokenAlreadyRevoked(tokenId);
+        if (att.tier <= data.tier) revert TierUpgradeFailed();
+
+        _validateAttestation(att, signature);
+        usedAttestationNonces[att.nonce] = true;
+
+        Tier oldTier = Tier(data.tier);
+        data.tier = att.tier;
+        data.lastUpgradedAt = uint128(block.timestamp);
+
+        emit TierUpgraded(msg.sender, tokenId, oldTier, Tier(att.tier), block.timestamp);
     }
 
     /**
@@ -316,6 +402,33 @@ contract PoLIdentity is ERC721, Ownable, ReentrancyGuard, ISoulbound {
 
     function _exists(uint256 tokenId) internal view returns (bool) {
         return tokenId != 0 && tokenId <= nextTokenId && _ownerOf(tokenId) != address(0);
+    }
+
+    function _validateAttestation(
+        Attestation calldata att,
+        bytes calldata signature
+    ) internal view {
+        if (!issuerRegistry.isTrustedIssuer(att.issuer)) revert IssuerNotTrusted(att.issuer);
+        if (att.subject != msg.sender) revert InvalidAttestationSubject(att.subject, msg.sender);
+        if (att.expiresAt < block.timestamp) revert AttestationExpired(att.expiresAt);
+        if (usedAttestationNonces[att.nonce]) revert AttestationNonceUsed(att.nonce);
+
+        bytes32 structHash = keccak256(
+            abi.encode(
+                ATTESTATION_TYPEHASH,
+                att.issuer,
+                att.subject,
+                att.tier,
+                att.activePeriods,
+                att.totalPeriods,
+                att.issuedAt,
+                att.expiresAt,
+                att.nonce
+            )
+        );
+        bytes32 digest = _hashTypedDataV4(structHash);
+        address recovered = ECDSA.recover(digest, signature);
+        if (recovered != att.issuer) revert InvalidAttestationSignature();
     }
 
     function transferFrom(address, address, uint256) public pure override {
